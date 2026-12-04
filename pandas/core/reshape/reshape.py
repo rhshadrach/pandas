@@ -13,7 +13,7 @@ import numpy as np
 from pandas._config.config import _global_config as config
 
 from pandas._libs import lib
-import pandas._libs.reshape as libreshape
+from pandas._libs.internals import BlockPlacement
 from pandas.errors import (
     Pandas4Warning,
     PerformanceWarning,
@@ -29,8 +29,8 @@ from pandas.core.dtypes.common import (
     ensure_platform_int,
     is_1d_only_ea_dtype,
     is_integer,
-    needs_i8_conversion,
 )
+from pandas.core.dtypes.concat import concat_compat
 from pandas.core.dtypes.dtypes import ExtensionDtype
 from pandas.core.dtypes.missing import (
     isna,
@@ -44,20 +44,20 @@ from pandas.core.algorithms import (
 )
 from pandas.core.arrays._mixins import NDArrayBackedExtensionArray
 from pandas.core.arrays.categorical import factorize_from_iterable
-from pandas.core.construction import ensure_wrapped_if_datetimelike
 from pandas.core.frame import DataFrame
 from pandas.core.indexes.api import (
     Index,
     MultiIndex,
     default_index,
 )
-from pandas.core.reshape.concat import concat
+from pandas.core.internals.blocks import new_block_2d
+from pandas.core.internals.construction import arrays_to_mgr
+from pandas.core.internals.managers import BlockManager
 from pandas.core.series import Series
 from pandas.core.sorting import (
     compress_group_index,
     decons_obs_group_ids,
     get_group_index,
-    get_group_index_sorter,
 )
 
 if TYPE_CHECKING:
@@ -225,30 +225,38 @@ class _Unstacker:
         return factorize(level_codes)[0]
 
     @cache_readonly
-    def _indexer(self) -> npt.NDArray[np.intp]:
-        # libreshape.unstack walks the values in the order they occupy in the
-        #  result, so sort the rows by (result row, result column).
-        comp_index, ngroups = self._comp_index_and_ngroups
+    def _selector(self) -> npt.NDArray[np.intp]:
+        """
+        For each entry of self.index, its position in the flattened
+        (length, width) result.
+        """
+        comp_index, _ = self._comp_index_and_ngroups
         stride = len(self.removed_level) + self.has_nan
-        keys = [comp_index, self._unstacked_level_codes]
-
-        # xnull=False shifts a -1 code to 0, which is where _make_selectors puts
-        #  it too via self.lift, so the two orderings stay in step.
-        ids = get_group_index(keys, (ngroups, stride), sort=True, xnull=False)
-        comp_ids, obs_ids = compress_group_index(ids, sort=True)
-        return get_group_index_sorter(ensure_platform_int(comp_ids), len(obs_ids))
+        return self._unstacked_level_codes + stride * comp_index + self.lift
 
     @cache_readonly
-    def _indexer_is_identity(self) -> bool:
+    def source_positions(self) -> npt.NDArray[np.intp]:
+        """
+        For each cell of the (length, width) result, the position in self.index
+        of the entry that lands there, or -1 if no entry does.
+        """
+        out = np.full(np.prod(self.full_shape), -1, dtype=np.intp)
+        out[self._selector] = np.arange(len(self.index), dtype=np.intp)
+        return out.reshape(self.full_shape)
+
+    @cache_readonly
+    def _is_reshape_only(self) -> bool:
+        """
+        Whether the result is a reshape of the values, i.e. every result cell is
+        filled and the entries of self.index are already in result order.
+        """
         # Note: index.is_monotonic_increasing would be wrong here: it reflects
         #  tuple values, which can be monotonic while the codes are not (GH#65107).
-        return lib.is_range_indexer(self._indexer, len(self.index))
-
-    def _make_sorted_values(self, values: np.ndarray) -> np.ndarray:
-        if self._indexer_is_identity:
-            return values
-        sorted_values = algos.take_nd(values, self._indexer, axis=0, allow_fill=False)
-        return sorted_values
+        return (
+            self.mask_all
+            and len(self.index) > 0
+            and lib.is_range_indexer(self._selector, len(self.index))
+        )
 
     def _make_selectors(self) -> None:
         comp_index, ngroups = self._comp_index_and_ngroups
@@ -257,9 +265,8 @@ class _Unstacker:
         self.full_shape = ngroups, stride
 
         # make the mask
-        selector = self._unstacked_level_codes + stride * comp_index + self.lift
         mask = np.zeros(np.prod(self.full_shape), dtype=bool)
-        mask.put(selector, True)
+        mask.put(self._selector, True)
 
         if mask.sum() < len(self.index):
             raise ValueError("Index contains duplicate entries, cannot reshape")
@@ -275,12 +282,6 @@ class _Unstacker:
     @cache_readonly
     def mask_all(self) -> bool:
         return bool(self.mask.all())
-
-    @cache_readonly
-    def arange_result(self) -> npt.NDArray[np.intp]:
-        # We cache this for reuse in ExtensionBlock._unstack
-        dummy_arr = np.arange(len(self.index), dtype=np.intp)
-        return self.get_new_values(dummy_arr, fill_value=-1)
 
     def get_result(self, obj, value_columns, fill_value) -> DataFrame:
         values = obj._values
@@ -309,97 +310,59 @@ class _Unstacker:
         return result
 
     def get_new_values(self, values, fill_value=None):
+        """
+        Unstack values of shape (len(self.index), k) into (length, k * width).
+        """
         if values.ndim == 1:
             values = values[:, np.newaxis]
+        return self.unstack_block_values(values.T, fill_value).T
 
-        sorted_values = self._make_sorted_values(values)
+    def unstack_block_values(self, values, fill_value=None):
+        """
+        Unstack values laid out as in a Block, i.e. of shape (k, len(self.index)),
+        into the Block layout of the result, (k * width, length).
 
-        # place the values
+        Result row ``c * width + j`` holds column ``j`` of the unstacked level
+        for value column ``c``.
+        """
         length, width = self.full_shape
-        stride = values.shape[1]
-        result_width = width * stride
-        result_shape = (length, result_width)
-        mask = self.mask
-        mask_all = self.mask_all
+        k = values.shape[0]
 
-        # we can simply reshape if we don't have a mask
-        if mask_all and len(values):
-            # sorted_values matches values when _indexer_is_identity,
-            #  i.e. when the codes-based sort indexer is a no-op.
-            #  _make_sorted_values short-circuits that case and returns
-            #  values directly.
-            new_values = (
-                sorted_values.reshape(length, width, stride)
+        if self._is_reshape_only:
+            return (
+                values.reshape(k, length, width)
                 .swapaxes(1, 2)
-                .reshape(result_shape)
+                .reshape(k * width, length)
             )
-            return new_values
 
         dtype = values.dtype
+        if not self.mask_all and not isinstance(dtype, ExtensionDtype):
+            old_dtype = dtype
+            dtype, fill_value = maybe_promote(dtype, fill_value)
+            if old_dtype != dtype and (
+                old_dtype.kind not in "iub" or not isna(fill_value)
+            ):
+                warnings.warn(
+                    # GH#12189, GH#53868
+                    "Using a fill_value that cannot be held in the existing "
+                    "dtype is deprecated and will raise in a future version.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
 
-        if isinstance(dtype, ExtensionDtype):
-            # GH#41875
-            # We are assuming that fill_value can be held by this dtype,
-            #  unlike the non-EA case that promotes.
-            cls = dtype.construct_array_type()
-            new_values = cls._empty(result_shape, dtype=dtype)
-            if not mask_all:
-                new_values[:] = fill_value
-        else:
-            if not mask_all:
-                old_dtype = dtype
-                dtype, fill_value = maybe_promote(dtype, fill_value)
-                if old_dtype != dtype:
-                    if old_dtype.kind not in "iub":
-                        warnings.warn(
-                            # GH#12189, GH#53868
-                            "Using a fill_value that cannot be held in the existing "
-                            "dtype is deprecated and will raise in a future version.",
-                            Pandas4Warning,
-                            stacklevel=find_stack_level(),
-                        )
-                    elif not isna(fill_value):
-                        warnings.warn(
-                            # GH#12189, GH#53868
-                            "Using a fill_value that cannot be held in the existing "
-                            "dtype is deprecated and will raise in a future version.",
-                            Pandas4Warning,
-                            stacklevel=find_stack_level(),
-                        )
-            new_values = np.empty(result_shape, dtype=dtype)
-            if not mask_all:
-                new_values.fill(fill_value)
-
-        name = dtype.name
-
-        # we need to convert to a basic dtype
-        # and possibly coerce an input to our output dtype
-        # e.g. ints -> floats
-        if needs_i8_conversion(values.dtype):
-            sorted_values = sorted_values.view("i8")
-            new_values = new_values.view("i8")
-        else:
-            sorted_values = sorted_values.astype(name, copy=False)
-
-        # fill in our values
-        libreshape.unstack(
-            sorted_values,
-            mask.view("u1"),
-            stride,
-            length,
-            width,
-            new_values,
+        # Taking along the transposed positions puts the result directly in
+        #  Block layout: entry j * length + r is result row r, column j.
+        indexer = self.source_positions.T.ravel()
+        if fill_value is None:
+            fill_value = lib.no_default
+        new_values = algos.take_nd(
+            values,
+            indexer,
+            axis=1,
+            fill_value=fill_value,
+            allow_fill=not self.mask_all,
         )
-
-        # reconstruct dtype if needed
-        if needs_i8_conversion(values.dtype):
-            # view as datetime64 so we can wrap in DatetimeArray and use
-            #  DTA's view method
-            new_values = new_values.view("M8[ns]")
-            new_values = ensure_wrapped_if_datetimelike(new_values)
-            new_values = new_values.view(values.dtype)
-
-        return new_values
+        return new_values.reshape(k * width, length)
 
     def get_new_columns(self, value_columns: Index | None):
         if value_columns is None:
@@ -1008,152 +971,159 @@ def stack_v3(frame: DataFrame, level: list[int]) -> Series | DataFrame:
         )
     if not len(level):
         return frame
+    columns = frame.columns
     set_levels = set(level)
-    stack_cols = frame.columns._drop_level_numbers(
-        [k for k in range(frame.columns.nlevels - 1, -1, -1) if k not in set_levels]
+    stack_cols = columns._drop_level_numbers(
+        [k for k in range(columns.nlevels - 1, -1, -1) if k not in set_levels]
+    )
+    stack_uniques = stack_cols.unique()
+    n_stack = len(stack_uniques)
+
+    # Columns of the result; None when all levels are stacked and the result
+    #  is a Series.
+    result_columns: Index | None
+    if len(level) == columns.nlevels:
+        result_columns = None
+        result_column_codes = np.zeros(len(columns), dtype=np.intp)
+        n_result_columns = 1
+    else:
+        remaining = columns._drop_level_numbers(sorted(level, reverse=True))
+        result_columns = remaining.unique()
+        result_column_codes = result_columns.get_indexer(remaining)
+        n_result_columns = len(result_columns)
+
+    # positions[s, j] is the position in frame.columns of the column holding
+    #  stacked value s of result column j, or -1 if frame has no such column.
+    positions = np.full((n_stack, n_result_columns), -1, dtype=np.intp)
+    positions[stack_uniques.get_indexer(stack_cols), result_column_codes] = np.arange(
+        len(columns), dtype=np.intp
     )
 
-    result: Series | DataFrame
-    if not isinstance(frame.columns, MultiIndex):
-        # GH#58817 Fast path when we're stacking the columns of a non-MultiIndex.
-        # When columns are homogeneous EAs, we pass through object
-        # dtype but this is still slightly faster than the normal path.
-        if len(frame.columns) > 0 and frame._is_homogeneous_type:
-            dtype = frame._mgr.blocks[0].dtype
-        else:
-            dtype = None
-        result = frame._constructor_sliced(
-            frame._values.reshape(-1, order="F"), dtype=dtype
-        )
-    else:
-        result = stack_reshape(frame, level, set_levels, stack_cols)
-
-    # Construct the correct MultiIndex by combining the frame's index and
-    # stacked columns.
-    ratio = 0 if frame.empty else len(result) // len(frame)
-
+    # Row r * n_stack + s of the result is row r of frame with stacked value s.
+    len_df = len(frame)
     index_levels: list[Index | np.ndarray] | FrozenList
     if isinstance(frame.index, MultiIndex):
         index_levels = frame.index.levels
-        index_codes = list(np.tile(frame.index.codes, (1, ratio)))
+        index_codes = [np.repeat(codes, n_stack) for codes in frame.index.codes]
     else:
         codes, uniques = factorize(frame.index)
         index_levels = [uniques]
-        index_codes = list(np.tile(codes, (1, ratio)))
+        index_codes = [np.repeat(codes, n_stack)]
 
     if len(level) > 1:
-        # Arrange columns in the order we want to take them, e.g. level=[2, 0, 1]
-        sorter = np.argsort(level)
-        assert isinstance(stack_cols, MultiIndex)
-        ordered_stack_cols = stack_cols._reorder_ilevels(sorter)
+        # Arrange levels in the order requested, e.g. level=[2, 0, 1]
+        assert isinstance(stack_uniques, MultiIndex)
+        ordered_stack_uniques = stack_uniques._reorder_ilevels(np.argsort(level))
+        column_levels = ordered_stack_uniques.levels
+        column_codes = ordered_stack_uniques.codes
     else:
-        ordered_stack_cols = stack_cols  # type: ignore[assignment]
-    ordered_stack_cols_unique = ordered_stack_cols.unique()
-    if isinstance(ordered_stack_cols, MultiIndex):
-        column_levels = ordered_stack_cols.levels
-        column_codes = ordered_stack_cols.drop_duplicates().codes
-    else:
-        codes, uniques = factorize(ordered_stack_cols_unique)
+        codes, uniques = factorize(stack_uniques)
         column_levels = [uniques]
         column_codes = [codes]
-
-    # error: Incompatible types in assignment (expression has type "list[ndarray[Any,
-    # dtype[Any]]]", variable has type "FrozenList")
-    column_codes = [np.repeat(codes, len(frame)) for codes in column_codes]  # type: ignore[assignment]
-    result.index = MultiIndex(
+        ordered_stack_uniques = stack_uniques
+    new_index = MultiIndex(
         levels=index_levels + column_levels,
-        codes=index_codes + column_codes,
-        names=frame.index.names + list(ordered_stack_cols.names),
+        codes=index_codes + [np.tile(codes, len_df) for codes in column_codes],
+        names=frame.index.names + list(ordered_stack_uniques.names),
         verify_integrity=False,
     )
 
-    # sort result, but faster than calling sort_index since we know the order we need
-    len_df = len(frame)
-    n_uniques = len(ordered_stack_cols_unique)
-    indexer = np.arange(n_uniques)
-    idxs = np.tile(len_df * indexer, len_df) + np.repeat(np.arange(len_df), n_uniques)
-    result = result.take(idxs)
-
-    # Reshape/rename if needed and dropna
-    if result.ndim == 2 and frame.columns.nlevels == len(level):
-        if len(result.columns) == 0:
-            result = Series(index=result.index)
-        else:
-            result = result.iloc[:, 0]
-    if result.ndim == 1:
+    mgr_columns = default_index(n_result_columns)
+    mgr = _stack_take(frame, positions, mgr_columns, new_index)
+    if result_columns is None:
+        result = frame._constructor_sliced_from_mgr(mgr.iget(0), axes=[new_index])
         result.name = None
+        return result
+    mgr.set_axis(0, result_columns)
+    return frame._constructor_from_mgr(mgr, axes=mgr.axes)
 
-    return result
 
-
-def stack_reshape(
-    frame: DataFrame, level: list[int], set_levels: set[int], stack_cols: Index
-) -> Series | DataFrame:
-    """Reshape the data of a frame for stack.
-
-    This function takes care of most of the work that stack needs to do. Caller
-    will sort the result once the appropriate index is set.
+def _stack_take(
+    frame: DataFrame,
+    positions: npt.NDArray[np.intp],
+    columns: Index,
+    index: MultiIndex,
+) -> BlockManager:
+    """
+    Gather the values of the stacked frame.
 
     Parameters
     ----------
-    frame: DataFrame
+    frame : DataFrame
         DataFrame that is to be stacked.
-    level: list of ints.
-        Levels of the columns to stack.
-    set_levels: set of ints.
-        Same as level, but as a set.
-    stack_cols: Index.
-        Columns of the result when the DataFrame is stacked.
+    positions : np.ndarray[intp] of shape (n_stack, n_result_columns)
+        positions[s, j] is the position in frame.columns of the column feeding
+        stacked value s of result column j, or -1 where that is missing.
+    columns : Index
+        Columns of the returned BlockManager.
+    index : MultiIndex
+        Index of the returned BlockManager, of length len(frame) * n_stack.
 
     Returns
     -------
-    The data of behind the stacked DataFrame.
+    BlockManager
+        Row ``r * n_stack + s`` of column j holds row r of the frame column
+        ``positions[s, j]``.
     """
-    # non-MultIndex takes a fast path.
-    assert isinstance(frame.columns, MultiIndex)
-    # If we need to drop `level` from columns, it needs to be in descending order
-    drop_levnums = sorted(level, reverse=True)
+    n_stack, n_result_columns = positions.shape
+    len_df = len(frame)
+    mgr = frame._mgr
+    missing = (positions == -1).any(axis=0)
 
-    # Grab data for each unique index to be stacked
-    buf = []
-    for idx in stack_cols.unique():
-        if len(frame.columns) == 1:
-            data = frame.copy(deep=False)
-        else:
-            # Take the data from frame corresponding to this idx value
-            if len(level) == 1:
-                idx = (idx,)
-            gen = iter(idx)
-            column_indexer = tuple(
-                next(gen) if k in set_levels else slice(None)
-                for k in range(frame.columns.nlevels)
-            )
-            data = frame.loc[:, column_indexer]
+    if len(frame.columns) == 0:
+        # Nothing to take from; the result has no rows.
+        dtype = frame._values.dtype
+        arrays = [np.empty(0, dtype=dtype) for _ in range(n_result_columns)]
+        return arrays_to_mgr(arrays, columns, index, verify_integrity=False)
 
-        if len(level) < frame.columns.nlevels:
-            data.columns = data.columns._drop_level_numbers(drop_levnums)
-        elif stack_cols.nlevels == 1:
-            if data.ndim == 1:
-                data.name = 0
+    if mgr.is_single_block and isinstance(mgr.blocks[0].values, np.ndarray):
+        # Take the rows of the block for each (j, s) pair, then interleave the
+        #  rows of the frame with the stacked values via a transpose. Only the
+        #  result columns with missing values need allow_fill, which may
+        #  change the dtype, so they get a block of their own.
+        blk = mgr.blocks[0]
+        # Rows of the block in order of frame.columns
+        values = blk.values[np.argsort(blk.mgr_locs.as_array)]
+        blocks = []
+        for allow_fill in (False, True):
+            locs = np.flatnonzero(missing == allow_fill)
+            if not len(locs):
+                continue
+            indexer = positions[:, locs].T.ravel()
+            if not allow_fill and lib.is_range_indexer(indexer, len(values)):
+                taken = values
             else:
-                data.columns = default_index(len(data.columns))
-        buf.append(data)
+                taken = algos.take_nd(values, indexer, axis=0, allow_fill=allow_fill)
+            new_values = (
+                taken.reshape(len(locs), n_stack, len_df)
+                .transpose(0, 2, 1)
+                .reshape(len(locs), len_df * n_stack)
+            )
+            refs = blk.refs if np.may_share_memory(new_values, blk.values) else None
+            blocks.append(
+                new_block_2d(new_values, placement=BlockPlacement(locs), refs=refs)
+            )
+        return BlockManager(tuple(blocks), [columns, index], verify_integrity=False)
 
-    if len(buf) > 0 and not frame.empty:
-        result = concat(buf, ignore_index=True)
-    else:
-        # input is empty
-        if len(level) < frame.columns.nlevels:
-            # concat column order may be different from dropping the levels
-            new_columns = frame.columns._drop_level_numbers(drop_levnums).unique()
-        else:
-            new_columns = [0]  # type: ignore[assignment]
-        result = DataFrame(columns=new_columns, dtype=frame._values.dtype)
-
-    if len(level) < frame.columns.nlevels:
-        # concat column order may be different from dropping the levels
-        desired_columns = frame.columns._drop_level_numbers(drop_levnums).unique()
-        if not result.columns.equals(desired_columns):
-            result = result[desired_columns]
-
-    return result
+    # Result column j is the concatenation of the frame columns feeding it,
+    #  with rows reordered so that the stacked values of each frame row are
+    #  adjacent.
+    interleave = (
+        np.arange(len_df, dtype=np.intp)[:, None]
+        + len_df * np.arange(n_stack, dtype=np.intp)
+    ).ravel()
+    arrays = []
+    for j in range(n_result_columns):
+        pieces: list[ArrayLike | None] = [
+            frame._ixs(loc, axis=1)._values if loc != -1 else None
+            for loc in positions[:, j]
+        ]
+        if missing[j]:
+            present = next(piece for piece in pieces if piece is not None)
+            all_na = algos.take_nd(
+                present, np.full(len_df, -1, dtype=np.intp), allow_fill=True
+            )
+            pieces = [all_na if piece is None else piece for piece in pieces]
+        stacked = concat_compat(cast("list[ArrayLike]", pieces))
+        arrays.append(algos.take_nd(stacked, interleave, allow_fill=False))
+    return arrays_to_mgr(arrays, columns, index, verify_integrity=False)

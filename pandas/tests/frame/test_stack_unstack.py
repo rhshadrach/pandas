@@ -3162,3 +3162,19 @@ def test_stack_na_label_lookup(na_in, labels):
     # like any MultiIndex, unstack puts the -1 coded label first
     unstacked = result.unstack(level=0 if na_in == "index" else 1)
     tm.assert_index_equal(unstacked.columns, labels.take([1, 0, 2]))
+
+
+def test_stack_mixed_extension_dtypes():
+    # GH#??? the result has the common dtype of the columns, not object
+    df = pd.DataFrame(
+        {
+            "a": pd.array([1, 2], dtype="Int64"),
+            "b": pd.array([1.5, None], dtype="Float64"),
+        }
+    )
+    result = df.stack()
+    expected = pd.Series(
+        pd.array([1.0, 1.5, 2.0, None], dtype="Float64"),
+        index=pd.MultiIndex.from_product([[0, 1], ["a", "b"]]),
+    )
+    tm.assert_series_equal(result, expected)

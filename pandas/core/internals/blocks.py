@@ -1151,12 +1151,11 @@ class Block(PandasObject, libinternals.Block):
         blocks : list of Block
             New blocks of unstacked values.
         """
-        new_values = unstacker.get_new_values(self.values.T, fill_value=fill_value)
-        new_values = new_values.T
+        new_values = unstacker.unstack_block_values(self.values, fill_value=fill_value)
 
-        # get_new_values can return a view of self.values on the identity-indexer
-        #  fast path (see _Unstacker._make_sorted_values); every other path copies
-        #  via take_nd.  Gate on that, then the O(1) may_share_memory, so CoW
+        # unstack_block_values returns a view of self.values when the unstack is
+        #  a pure reshape (see _Unstacker._is_reshape_only); every other path
+        #  copies via take_nd.  Gate on that, then the O(1) may_share_memory, so CoW
         #  tracks the reference.  GH#65107.  For NDArrayBacked EAs (e.g. tz-aware
         #  datetime, period) np.asarray boxes to object, so may_share_memory on
         #  the EA objects is always False; compare the backing ._ndarray instead
@@ -1167,7 +1166,7 @@ class Block(PandasObject, libinternals.Block):
             values = cast("NDArrayBackedExtensionArray", self.values)
             source, unstacked = values._ndarray, new_values._ndarray
 
-        if unstacker._indexer_is_identity and np.may_share_memory(unstacked, source):
+        if unstacker._is_reshape_only and np.may_share_memory(unstacked, source):
             refs = self.refs
         else:
             refs = None
@@ -2325,11 +2324,11 @@ class ExtensionBlock(EABackedBlock):
         # We override Block._unstack, which unstacks directly on the
         # values of the array. For EA-backed blocks, this would require
         # converting to a 2-D ndarray of objects.
-        # Instead, we unstack an ndarray of integer positions, followed by
-        # a `take` on the actual values.
+        # Instead, we take the actual values at the positions each result
+        # cell comes from.
 
         # Caller is responsible for ensuring self.shape[-1] == len(unstacker.index)
-        new_values = unstacker.arange_result
+        new_values = unstacker.source_positions
 
         # needs_masking[i] calculated once in BlockManager.unstack tells
         #  us if there are any -1s in the relevant indices.  When False,
