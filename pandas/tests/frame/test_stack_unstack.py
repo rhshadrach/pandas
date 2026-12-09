@@ -1471,8 +1471,7 @@ def test_unstack_sort_false_nan_series(levels2):
 
 def test_unstack_sort_false_unsorted_with_gaps():
     # Unsorted MI with missing combinations, unstacking non-last level
-    # with sort=False. Exercises the identity=False, mask_all=False,
-    # sort=False path through _Unstacker.get_new_values.
+    # with sort=False.
     index = pd.MultiIndex.from_tuples([("b", 1), ("a", 2), ("b", 2)], names=["x", "y"])
     ser = pd.Series([10, 20, 30], index=index)
     result = ser.unstack(level=0, sort=False)
@@ -1490,8 +1489,6 @@ def test_unstack_sort_false_multiple_remaining_levels(frame, dtype):
     # GH#62816 With two or more levels left over, the result rows
     #  follow first appearance, but the values were laid out in lexicographic
     #  order of the remaining codes, so they landed under the wrong labels.
-    #  The extension dtypes go through BlockManager.unstack instead of
-    #  _Unstacker.get_result, which consumes the same machinery differently.
     if dtype == "int64[pyarrow]":
         pytest.importorskip("pyarrow")
     index = pd.MultiIndex.from_tuples(
@@ -1575,9 +1572,8 @@ def test_unstack_sort_false_does_not_collapse_rows():
 
 
 def test_unstack_multiple_sort_false_multiple_remaining_levels():
-    # GH#62816 _unstack_multiple routes through the same _Unstacker, so
-    #  unstacking several levels at once and leaving two or more behind hit
-    #  the same misplacement.
+    # GH#62816 unstacking several levels at once and leaving two or more behind
+    #  hit the same misplacement.
     index = pd.MultiIndex.from_tuples(
         [(2, "a", 9, "p"), (1, "c", 9, "p"), (2, "c", 9, "p")],
         names=["x", "y", "z", "w"],
@@ -3178,3 +3174,96 @@ def test_unstack_sort_unused_level_values():
         columns=pd.Index([1, 5]),
     )
     tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "Int64"])
+def test_unstack_sort_false_unused_level_value(dtype):
+    # GH#66673 the unstacked level has a value no row uses
+    mi = pd.MultiIndex(
+        levels=[["x", "y"], ["a", "b", "c"]], codes=[[0, 0, 1], [2, 1, 2]]
+    )
+    df = pd.DataFrame({"v": pd.array([1, 2, 3], dtype=dtype)}, index=mi)
+    result = df.unstack(sort=False)
+    expected = pd.DataFrame(
+        [[1, 2], [3, None]],
+        index=["x", "y"],
+        columns=pd.MultiIndex.from_tuples([("v", "c"), ("v", "b")]),
+        dtype=dtype,
+    )
+    tm.assert_frame_equal(result, expected)
+
+
+def test_unstack_sort_false_slice_columns():
+    # GH#??? the result columns are lexsorted, so they can be sliced
+    mi = pd.MultiIndex.from_product([["x", "y"], ["c", "a", "b"]])
+    df = pd.DataFrame({"v": range(6)}, index=mi)
+    result = df.unstack(sort=False).loc[:, ("v", slice("c", "a"))]
+    expected = pd.DataFrame(
+        [[0, 1], [3, 4]],
+        index=["x", "y"],
+        columns=pd.MultiIndex.from_tuples([("v", "c"), ("v", "a")]),
+    )
+    tm.assert_frame_equal(result, expected)
+
+
+def test_unstack_all_levels_order():
+    # GH#??? the levels of the result are in the order requested
+    mi = pd.MultiIndex.from_tuples([(0, "a", 1.5), (1, "b", 2.5)], names=list("xyz"))
+    df = pd.DataFrame({"v": [1, 2]}, index=mi)
+    result = df.unstack([1, 2, 0])
+    expected = pd.Series(
+        [1, 2],
+        index=pd.MultiIndex.from_tuples(
+            [("v", "a", 1.5, 0), ("v", "b", 2.5, 1)], names=[None, "y", "z", "x"]
+        ),
+    )
+    tm.assert_series_equal(result, expected)
+
+
+def test_unstack_all_levels_series_raises():
+    # GH#??? no level would be left to label the rows
+    ser = pd.Series([1, 2], index=pd.MultiIndex.from_tuples([(0, "a"), (1, "b")]))
+    msg = "Cannot unstack all levels of the index of a Series"
+    with pytest.raises(ValueError, match=msg):
+        ser.unstack([0, 1])
+
+
+def test_unstack_datetime_fill_value_cannot_be_held():
+    # GH#??? raised TypeError when some cells were missing
+    mi = pd.MultiIndex.from_tuples([("x", "b"), ("x", "a"), ("y", "a")])
+    dti = pd.date_range("2020-01-01", periods=3)
+    df = pd.DataFrame({"v": dti}, index=mi)
+    msg = "Using a fill_value that cannot be held in the existing dtype"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = df.unstack(fill_value=0)
+    expected = pd.DataFrame(
+        [[dti[1], dti[0]], [dti[2], 0]],
+        index=["x", "y"],
+        columns=pd.MultiIndex.from_tuples([("v", "a"), ("v", "b")]),
+        dtype=object,
+    )
+    tm.assert_frame_equal(result, expected)
+
+
+def test_unstack_unused_fill_value_keeps_dtype():
+    # GH#??? no cell is missing, so fill_value does not affect the dtype
+    mi = pd.MultiIndex.from_tuples([("x", "b"), ("x", "a")])
+    dti = pd.date_range("2020-01-01", periods=2)
+    df = pd.DataFrame({"v": dti}, index=mi)
+    result = df.unstack(fill_value=0)
+    expected = pd.DataFrame(
+        [[dti[1], dti[0]]],
+        index=["x"],
+        columns=pd.MultiIndex.from_tuples([("v", "a"), ("v", "b")]),
+    )
+    tm.assert_frame_equal(result, expected)
+
+
+def test_unstack_empty_multiple_levels():
+    # GH#??? the second level is unstacked from a frame that has no columns
+    mi = pd.MultiIndex.from_arrays([[], [], []], names=list("xyz"))
+    columns = pd.MultiIndex.from_tuples([("p", 1)])
+    df = pd.DataFrame(np.empty((0, 1)), index=mi, columns=columns)
+    result = df.unstack([0, 1])
+    assert result.shape == (0, 0)
+    assert result.columns.names == [None, None, "x", "y"]
