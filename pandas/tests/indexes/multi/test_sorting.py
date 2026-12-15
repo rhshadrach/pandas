@@ -296,15 +296,15 @@ def test_remove_unused_nan(level0, level1):
         assert "unused" not in result.levels[level]
 
 
-@pytest.mark.parametrize("codes", [[2, 0, 2], [2, -1, 0]])
-def test_remove_unused_levels_keeps_level_order(codes):
-    # GH#??? used values keep their order in the level, not the order in
+@pytest.mark.parametrize(
+    "codes, expected_codes", [([2, 0, 2], [1, 0, 1]), ([2, -1, 0], [1, -1, 0])]
+)
+def test_remove_unused_levels_keeps_level_order(codes, expected_codes):
+    # GH#61245 used values keep their order in the level, not the order in
     #  which they appear in the codes
     mi = pd.MultiIndex(levels=[[1, 3, 5, 7]], codes=[codes])
     result = mi.remove_unused_levels()
-    expected = pd.MultiIndex(
-        levels=[[1, 5]], codes=[[{2: 1, 0: 0, -1: -1}[c] for c in codes]]
-    )
+    expected = pd.MultiIndex(levels=[[1, 5]], codes=[expected_codes])
     tm.assert_index_equal(result, expected, exact=True)
     tm.assert_index_equal(result.levels[0], expected.levels[0])
 
