@@ -19,6 +19,8 @@ import warnings
 
 import numpy as np
 
+from pandas._config import using_python_scalars
+
 from pandas._libs import (
     lib,
     missing as libmissing,
@@ -55,7 +57,10 @@ from pandas.errors.messages import (
 from pandas.util._decorators import set_module
 from pandas.util._exceptions import find_stack_level
 
-from pandas.core.dtypes.cast import LossySetitemError
+from pandas.core.dtypes.cast import (
+    LossySetitemError,
+    maybe_unbox_numpy_scalar,
+)
 from pandas.core.dtypes.common import (
     is_float_dtype,
     is_integer_dtype,
@@ -69,6 +74,7 @@ from pandas.core.dtypes.common import (
 from pandas.core.dtypes.concat import concat_compat
 from pandas.core.dtypes.dtypes import (
     ArrowDtype,
+    BaseMaskedDtype,
     CategoricalDtype,
     IntervalDtype,
 )
@@ -724,7 +730,11 @@ class IntervalArray(IntervalMixin, ExtensionArray):
             # scalar
             if is_scalar(left) and isna(left):
                 return self._fill_value
-            return Interval(left, right, self.closed)
+            return Interval(
+                maybe_unbox_numpy_scalar(left),
+                maybe_unbox_numpy_scalar(right),
+                self.closed,
+            )
         if np.ndim(left) > 1:
             # GH#30588 multi-dimensional indexer disallowed
             raise ValueError("multi-dimensional indexing not allowed")
@@ -1687,6 +1697,16 @@ class IntervalArray(IntervalMixin, ExtensionArray):
         right = self._right
         mask = self.isna()
         closed = self.closed
+
+        if using_python_scalars() and (
+            isinstance(left, np.ndarray) or isinstance(left.dtype, BaseMaskedDtype)
+        ):
+            # ndarray.tolist returns NumPy scalars for longdouble
+            if left.dtype.type is np.longdouble:
+                left = left.astype(np.float64)
+                right = right.astype(np.float64)
+            left = left.tolist()
+            right = right.tolist()
 
         result = np.empty(len(left), dtype=object)
         for i, left_value in enumerate(left):

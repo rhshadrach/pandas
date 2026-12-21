@@ -527,3 +527,28 @@ def test_mid_no_overflow_ea(dtype, left, right, mid, mid_dtype):
         pd.array(left, dtype=dtype), pd.array(right, dtype=dtype)
     )
     tm.assert_index_equal(arr.mid, pd.Index(pd.array(mid, dtype=mid_dtype)))
+
+
+@pytest.mark.parametrize(
+    "breaks, python_type",
+    [
+        (np.array([0, 1, 2], dtype="int64"), int),
+        (np.array([0, 1, 2], dtype="uint64"), int),
+        (np.array([0.0, 0.5, 1.0], dtype="float32"), float),
+        (np.array([0.0, 0.5, 1.0], dtype="longdouble"), float),
+        (pd.array([0, 1, 2], dtype="Int64"), int),
+        (pd.array([0.0, 0.5, 1.0], dtype="Float64"), float),
+    ],
+)
+def test_endpoints_python_scalars(breaks, python_type, using_python_scalars):
+    # GH#64266
+    arr = IntervalArray.from_breaks(breaks)
+    expected = pd.Interval(breaks[0], breaks[1])
+    for result in [arr[0], next(iter(arr))]:
+        assert result == expected
+        if using_python_scalars:
+            assert type(result.left) is python_type
+            assert type(result.right) is python_type
+        else:
+            assert isinstance(result.left, np.generic)
+            assert isinstance(result.right, np.generic)
